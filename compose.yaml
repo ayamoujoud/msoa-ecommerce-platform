@@ -1,0 +1,236 @@
+services:
+  dashboard-db:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: dashboard_db
+      POSTGRES_USER: dashboard
+      POSTGRES_PASSWORD: dashboard_pwd
+    volumes:
+      - dashboard_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U dashboard -d dashboard_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+  dashboard-service:
+    build: ./dashboard-service
+    environment:
+      DATABASE_URL: postgresql://dashboard:dashboard_pwd@dashboard-db:5432/dashboard_db
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    ports:
+      - "127.0.0.1:8087:8086"
+    depends_on:
+      dashboard-db:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+  kafka:
+    image: apache/kafka:3.9.1
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_LOG_RETENTION_HOURS: 168
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    # Pas de port publie : seuls les conteneurs du reseau Compose y accedent (kafka:9092)
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+
+  # Cree les topics avant le demarrage des producteurs (3 partitions, retention 7 jours)
+  kafka-init:
+    image: apache/kafka:3.9.1
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        for t in auth-events ecommerce.events inventory-events payments-events shipping-events; do
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists
+        --topic $$t --partitions 3 --replication-factor 1 --config retention.ms=604800000 || exit 1;
+        done
+    restart: "no"
+
+  rabbitmq:
+    image: rabbitmq:3-management
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-ecommerce}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-ecommerce-local}
+    ports:
+      - "127.0.0.1:15672:15672"
+
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  shipping-service:
+    image: ${SHIPPING_IMAGE:-msoa-lab6/shipping-service:1.1}
+    environment:
+      PORT: 8086
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      RABBITMQ_USER: ${RABBITMQ_USER:-ecommerce}
+      RABBITMQ_PASS: ${RABBITMQ_PASSWORD:-ecommerce-local}
+      DATABASE_URL: sqlite:///./data/shipping.db
+    ports:
+      - "127.0.0.1:8086:8086" # Direct local checks
+    volumes:
+      - shipping_data:/app/data
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+
+
+  api-gateway:
+    image: ${GATEWAY_IMAGE:-msoa-lab6/api-gateway:1.1}
+    environment:
+      INITIAL_SERVICE_ADDRESSES: >-
+        {"auth-service":"http://auth-service:8081","catalog-service":"http://catalog-service:8082",
+        "inventory-service":"http://inventory-service:8083","orders-service":"http://orders-service:8084",
+        "payments-service":"http://payments-service:8085","shipping-service":"http://shipping-service:8086"}
+    ports:
+      - "${GATEWAY_PORT:-8080}:8080"
+
+  auth-service:
+    image: hibahypen1/auth-service:1.0
+    environment:
+      # Secret a surcharger via un fichier .env (non versionne) : AUTH_JWT_SECRET=...
+      AUTH_JWT_SECRET: ${AUTH_JWT_SECRET:-une-cle-secrete-tres-longue-de-plus-de-32-caracteres-2026}
+      AUTH_DB_PATH: /app/data/auth.db
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      REGISTRY_URL: http://api-gateway:8080
+      SERVICE_NAME: auth-service
+      SERVICE_ADDRESS: http://auth-service:8081
+    volumes:
+      - auth_data:/app/data
+    # Pas de port publie : AUTH est joint uniquement via le Gateway (/auth/...)
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      api-gateway:
+        condition: service_started
+
+  catalog-service:
+    image: ouatile/catalog-service:1.0
+    environment:
+      CATALOG_DB_PATH: /app/data/catalog.db
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    volumes:
+      - catalog_data:/app/data
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+
+  inventory-db:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: inventory
+      POSTGRES_USER: inventory
+      POSTGRES_PASSWORD: ${INVENTORY_DB_PASSWORD:-inventory-local}
+    volumes:
+      - inventory_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U inventory -d inventory"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  inventory-service:
+    build: ./inventory-service
+    environment:
+      DB_HOST: inventory-db
+      DB_PORT: "5432"
+      DB_USER: inventory
+      DB_PASSWORD: ${INVENTORY_DB_PASSWORD:-inventory-local}
+      DB_NAME: inventory
+    ports:
+      - "127.0.0.1:8083:8083"
+    depends_on:
+      inventory-db:
+        condition: service_healthy
+
+  orders-service:
+    image: hibamhada/orders-service:1.0
+    environment:
+      CATALOG_URL: http://catalog-service:8082
+      SHIPPING_URL: http://shipping-service:8086
+      INVENTORY_GRPC_ADDR: inventory-service:50051
+      DB_PATH: /app/data/orders.db
+    volumes:
+      - orders_data:/app/data
+    depends_on:
+      - catalog-service
+      - inventory-service
+      - shipping-service
+
+  payments-db:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: payments_db
+      POSTGRES_USER: payments
+      POSTGRES_PASSWORD: ${PAYMENTS_DB_PASSWORD:-payments_pwd}
+    volumes:
+      - payments_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U payments -d payments_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  payments-service:
+    image: ayamoujoud/payments-service:2.1
+    environment:
+      ORDERS_URL: http://orders-service:8084
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      RABBITMQ_USER: ${RABBITMQ_USER:-ecommerce}
+      RABBITMQ_PASS: ${RABBITMQ_PASSWORD:-ecommerce-local}
+      DATABASE_URL: postgresql://payments:${PAYMENTS_DB_PASSWORD:-payments_pwd}@payments-db:5432/payments_db
+    depends_on:
+      orders-service:
+        condition: service_started
+      rabbitmq:
+        condition: service_healthy
+      payments-db:
+        condition: service_healthy
+
+  analytics-service:
+    image: ${ANALYTICS_IMAGE:-msoa-lab6/analytics-service:1.0}
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+  
+
+volumes:
+  kafka_data:
+  shipping_data:
+  auth_data:
+  catalog_data:
+  orders_data:
+  payments_data:
+  payments_pgdata:
+  inventory_data:
+  rabbitmq_data:
+  inventory_pgdata:
+    external: true
+  dashboard_pgdata:
