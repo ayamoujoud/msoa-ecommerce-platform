@@ -1,0 +1,41 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: catalog-deployment
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: catalog
+  template:
+    metadata:
+      labels:
+        app: catalog
+    spec:
+      containers:
+        - name: catalog
+          image: ouatile/catalog-service:3.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8082
+          env:
+            - name: KAFKA_BOOTSTRAP_SERVERS
+              value: "kafka:19092"
+            - name: CATALOG_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: catalog-db-secret
+                  key: database-url
+            - name: JWT_ISSUER
+              value: "http://localhost:8090/realms/msoa-shop"
+            - name: JWT_AUDIENCE
+              value: "catalog-api"
+            - name: JWT_JWKS_URL
+              value: "http://host.docker.internal:8090/realms/msoa-shop/protocol/openid-connect/certs"
+          resources:
+            requests:
+              cpu: "200m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"
